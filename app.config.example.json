@@ -1,0 +1,42 @@
+{
+  "port": 3000,
+  "sample_rate": 44100,
+  "reference_wav": "chirp_8s_log.wav",
+  "recording": {
+    "capture_device": "hw:CARD=CODEC,DEV=0",
+    "playback_device": "outputdac_direct",
+    "pre_roll_seconds": 1,
+    "post_roll_seconds": 1,
+    "mixer_card": "CODEC",
+    "mixer_control": "PCM",
+    "measurement_level_percent": 80
+  },
+  "brutefir": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 3500,
+    "left_filter": "drc_l",
+    "right_filter": "drc_r",
+    "flat_coefficient": "flat",
+    "left_passthrough_coefficient": "left_passthrough",
+    "right_passthrough_coefficient": "right_passthrough",
+    "left_coefficient": "left_convolver",
+    "right_coefficient": "right_convolver",
+    "live_left_raw": "impulse-left.raw",
+    "live_right_raw": "impulse-right.raw",
+    "live_left_passthrough_raw": "passthrough-left.raw",
+    "live_right_passthrough_raw": "passthrough-right.raw",
+    "restart_service": "brutefir"
+  },
+  "radio": {
+    "alsa_device": "streamer_out",
+    "default_volume": 78,
+    "pause_services_during_measurement": [
+      "mpd-router",
+      "shairport-sync",
+      "upmpdcli",
+      "mpd",
+      "adc-forwarder"
+    ]
+  }
+}

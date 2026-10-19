@@ -1,0 +1,38 @@
+[
+  {
+    "name": "BBC World Service",
+    "url": "http://lsn.lv/bbcradio.m3u8?station=bbc_world_service&bitrate=96000"
+  },
+  {
+    "name": "BBC Radio 2",
+    "url": "http://lsn.lv/bbcradio.m3u8?station=bbc_radio_two&bitrate=96000"
+  },
+  {
+    "name": "BBC Radio 3",
+    "url": "http://lsn.lv/bbcradio.m3u8?station=bbc_radio_three&bitrate=96000"
+  },
+  {
+    "name": "BBC Radio 3 Unwind",
+    "url": "http://lsn.lv/bbcradio.m3u8?station=bbc_radio_three_unwind&bitrate=96000&uk=1"
+  },
+  {
+    "name": "BBC Radio 4",
+    "url": "http://lsn.lv/bbcradio.m3u8?station=bbc_radio_fourfm&bitrate=96000"
+  },
+  {
+    "name": "BBC Radio 4 Extra",
+    "url": "http://lsn.lv/bbcradio.m3u8?station=bbc_radio_four_extra&bitrate=96000"
+  },
+  {
+    "name": "Argentine Tango Radio",
+    "url": "https://ais-sa2.cdnstream1.com/2202_128.mp3"
+  },
+  {
+    "name": "Venice Classic Radio",
+    "url": "https://uk2.streamingpulse.com/ssl/vcr1"
+  },
+  {
+    "name": "Classic FM",
+    "url": "http://media-ice.musicradio.com/ClassicFMMP3"
+  }
+]

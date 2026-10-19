@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Room correction</title>
+  <style>
+    :root { color-scheme: dark; --bg:#101416; --panel:#192025; --line:#334047; --text:#ecf2f3; --muted:#9eafb5; --accent:#6bd4b3; --blue:#74b9ff; --danger:#ff7777; }
+    * { box-sizing:border-box } body { margin:0; font:15px/1.45 system-ui,sans-serif; background:var(--bg); color:var(--text) }
+    header { position:sticky; top:0; z-index:2; display:flex; align-items:center; gap:14px; padding:14px 4vw; background:#11191deF; border-bottom:1px solid var(--line); backdrop-filter:blur(10px) }
+    header h1 { font-size:20px; margin:0 auto 0 0 } main { width:min(1180px,92vw); margin:24px auto 60px; display:grid; gap:18px }
+    .panel { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:18px }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(270px,1fr)); gap:18px } h2,h3 { margin:0 0 12px } p { color:var(--muted) }
+    button,.button,select,input { font:inherit; color:var(--text); background:#222c31; border:1px solid #46565e; border-radius:8px; padding:9px 11px }
+    button,.button { cursor:pointer } button:hover,.button:hover { border-color:var(--accent) } button.primary { background:#176f5a; border-color:#3cb994 } button.danger { color:#ffc4c4 } button:disabled { opacity:.45; cursor:wait }
+    .row { display:flex; flex-wrap:wrap; align-items:center; gap:9px; margin:9px 0 } label { display:grid; gap:5px; color:var(--muted) } label.inline { display:flex; align-items:center }
+    .status { color:var(--muted) } .status.busy { color:#ffd479 } .status.error { color:var(--danger) } .pill { border:1px solid var(--line); border-radius:99px; padding:5px 10px; color:var(--muted) }
+    .pill.on { color:#bfffe9; border-color:#27866e } .mode button.active { background:#176f5a; border-color:var(--accent) }
+    .settings { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:10px } .settings input { width:100% }
+    table { width:100%; border-collapse:collapse } th,td { text-align:left; border-bottom:1px solid var(--line); padding:7px } td input { width:100% }
+    svg { width:100%; height:300px; background:#111719; border:1px solid var(--line); border-radius:9px }
+    #curveChart { cursor:crosshair; touch-action:none; user-select:none }
+    #curveChart .curve-point { cursor:grab; filter:drop-shadow(0 1px 2px #000) }
+    #curveChart .curve-point:active { cursor:grabbing }
+    .curve-help { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; margin:8px 2px 0; color:var(--muted); font-size:13px }
+    #pointReadout { color:var(--accent); font-variant-numeric:tabular-nums }
+    .analysis { display:grid; grid-template-columns:1fr 1fr; gap:12px } .analysis img { display:block; width:100%; min-height:180px; object-fit:contain; background:white; border-radius:8px }
+    dialog { width:min(700px,90vw); color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:14px } dialog::backdrop { background:#000a }
+    pre { white-space:pre-wrap; max-height:180px; overflow:auto; color:var(--muted) }
+    @media(max-width:700px){ .analysis{grid-template-columns:1fr} header{padding-inline:3vw} }
+  </style>
+</head>
+<body>
+<header>
+  <h1>Room correction</h1>
+  <span id="active" class="pill">No active profile</span>
+  <a class="button" href="/radio">Radio</a>
+  <button id="hardwareButton">Hardware</button>
+</header>
+<main>
+  <section class="panel">
+    <div class="row">
+      <label class="inline">Sound system / location <select id="profileSelect"></select></label>
+      <button id="newProfile">New named profile</button>
+      <button id="activateProfile" class="primary">Activate</button>
+      <span id="profileFacts" class="status"></span>
+    </div>
+    <div class="row mode">
+      <strong>A/B listening:</strong>
+      <button id="correctionMode">Current correction</button>
+      <button id="passthroughMode">Pass-through (level matched)</button>
+      <span class="status">Pass-through uses a gain-matched Dirac coefficient; audio remains in the same path.</span>
+    </div>
+  </section>
+
+  <div class="grid">
+    <section class="panel">
+      <h2>1. Measure</h2>
+      <p>Add measurements from different nearby listening positions. Each run records the left chirp and then the right chirp.</p>
+      <div class="row"><button id="record" class="primary">Record L + R</button><button id="clear" class="danger">Clear recordings</button></div>
+      <p id="recordStatus" class="status"></p>
+    </section>
+    <section class="panel">
+      <h2>2. Analyse</h2>
+      <p>Median-combine the recordings, estimate the system response, and create verified minimum-phase BruteFIR filters.</p>
+      <button id="analyse" class="primary">Analyse and build filters</button>
+      <p id="analysisStatus" class="status"></p>
+    </section>
+  </div>
+
+  <section class="panel">
+    <h2>Correction settings</h2>
+    <div class="settings">
+      <label>Strength<input id="strength" type="number" min="0" max="1.25" step="0.05"></label>
+      <label>Smoothing (1/N octave)<input id="smoothing_fraction" type="number" min="1" max="48" step="1"></label>
+      <label>Maximum boost (dB)<input id="max_boost_db" type="number" min="0" max="18" step="0.5"></label>
+      <label>Maximum cut (dB)<input id="max_cut_db" type="number" min="0" max="30" step="0.5"></label>
+      <label>Low correction limit (Hz)<input id="correction_low_hz" type="number" min="20" step="1"></label>
+      <label>High correction limit (Hz)<input id="correction_high_hz" type="number" max="20000" step="100"></label>
+    </div>
+    <div class="row"><button id="saveSettings">Save settings</button><span class="status">Re-analyse after changing these values.</span></div>
+  </section>
+
+  <section class="panel">
+    <h2>3. Listening preference / house curve</h2>
+    <p>Curves are reusable across profiles. Selecting one regenerates a causal FIR directly from the stored measurement.</p>
+    <div class="row">
+      <label class="inline">Curve <select id="curveSelect"></select></label>
+      <button id="assignCurve" class="primary">Apply</button>
+      <button id="newCurve">New curve</button>
+      <button id="saveCurve">Save curve</button>
+      <button id="undoCurve" disabled>Undo</button>
+      <button id="curveValues">Exact values…</button>
+      <button id="deleteCurve" class="danger">Delete</button>
+    </div>
+    <svg id="curveChart" viewBox="0 0 900 300" tabindex="0" role="img" aria-label="Interactive house curve editor"></svg>
+    <div class="curve-help">
+      <span>Click near a point to select · click elsewhere to add · drag to move · double-click or right-click to remove</span>
+      <output id="pointReadout">No point selected</output>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Verified result</h2>
+    <p>The dashed/requested response is compared with the FFT of the exact finite filter written to BruteFIR.</p>
+    <div class="analysis"><img id="leftAnalysis" alt="Left analysis"><img id="rightAnalysis" alt="Right analysis"></div>
+  </section>
+
+  <p id="globalStatus" class="status"></p>
+</main>
+
+<dialog id="hardwareDialog">
+  <h2>Hardware and runtime</h2>
+  <div class="settings">
+    <label>Capture device<input id="captureDevice" placeholder="hw:1,0"></label>
+    <label>Playback device<input id="playbackDevice" placeholder="outputdac_direct"></label>
+    <label>Mixer card<input id="mixerCard" placeholder="CODEC"></label>
+    <label>Mixer control<input id="mixerControl" placeholder="PCM"></label>
+    <label>Measurement level %<input id="measurementLevel" type="number" min="1" max="100"></label>
+    <label>Pre-roll seconds<input id="preRoll" type="number" min="0" max="5" step="0.1"></label>
+  </div>
+  <details><summary>Detected ALSA devices</summary><pre id="hardwareList"></pre></details>
+  <div class="row"><button id="saveHardware" class="primary">Save</button><button id="closeHardware">Cancel</button></div>
+</dialog>
+
+<dialog id="curveValuesDialog">
+  <h2>House curve values</h2>
+  <p>Edit precise frequency and gain values here. Changes are reflected in the graph immediately but are not stored until you select <strong>Save curve</strong>.</p>
+  <table><thead><tr><th>Frequency (Hz)</th><th>Preferred level (dB)</th><th></th></tr></thead><tbody id="pointRows"></tbody></table>
+  <div class="row"><button id="addPoint">Add point</button><button id="closeCurveValues" class="primary">Done</button></div>
+</dialog>
+
+<script>
+const $ = id => document.getElementById(id);
+let state, selectedProfile, curves, editingCurve;
+let curvePoints=[], curveHistory=[], selectedPoint=-1, draggingPoint=null, dragStart=null, suppressChartClick=false;
+const correctionFields = ["strength","smoothing_fraction","max_boost_db","max_cut_db","correction_low_hz","correction_high_hz"];
+const plot = { left:58, right:884, top:18, bottom:260, minFrequency:20, maxFrequency:20000, minDb:-30, maxDb:30 };
+
+async function api(url, options={}) {
+  const response = await fetch(url, { headers:{"Content-Type":"application/json"}, ...options });
+  const body = await response.json().catch(()=>({}));
+  if (!response.ok) throw new Error(body.error || `${response.status} ${response.statusText}`);
+  return body;
+}
+function setBusy(message="") { $("globalStatus").textContent=message; $("globalStatus").className=message?"status busy":"status"; document.querySelectorAll("button").forEach(b=>b.disabled=!!message); if(!message)updateUndoButton(); }
+function fail(error) { $("globalStatus").textContent=error.message; $("globalStatus").className="status error"; }
+function profile() { return state.profiles.find(item=>item.name===selectedProfile); }
+function pointsOf(curve) {
+  if (curve?.points) return structuredClone(curve.points);
+  if (curve?.control_points) return curve.control_points.map(p=>({frequency:p.freq,gain_db:p.db}));
+  return [{frequency:20,gain_db:0},{frequency:20000,gain_db:0}];
+}
+async function refresh(preferred) {
+  state=await api("/api/state"); curves=state.curves.curves; selectedProfile=preferred||selectedProfile||state.activeProfile||state.profiles[0]?.name;
+  $("profileSelect").innerHTML=state.profiles.map(p=>`<option>${escapeHtml(p.name)}</option>`).join("");
+  if(selectedProfile) $("profileSelect").value=selectedProfile;
+  $("active").textContent=state.activeProfile?`Active: ${state.activeProfile}`:"No active profile"; $("active").classList.toggle("on",!!state.activeProfile);
+  $("correctionMode").classList.toggle("active",state.playbackMode==="correction"); $("passthroughMode").classList.toggle("active",state.playbackMode==="passthrough");
+  renderProfile();
+}
+function escapeHtml(value){ const node=document.createElement("span"); node.textContent=value; return node.innerHTML; }
+function renderProfile(){
+  const p=profile(); if(!p){$("profileFacts").textContent="Create a profile to begin";return;}
+  $("profileFacts").textContent=`${p.recordings} measurement pair${p.recordings===1?"":"s"} · ${p.ready?"filter ready":"not analysed"}`;
+  $("recordStatus").textContent=`${p.recordings} left/right recording pair${p.recordings===1?"":"s"}`;
+  $("analysisStatus").textContent=p.analysed?"Stored measurement is ready for re-rendering":"Analysis required";
+  correctionFields.forEach(name=>$(name).value=p.correction[name]);
+  $("curveSelect").innerHTML=Object.keys(curves).map(name=>`<option>${escapeHtml(name)}</option>`).join("");
+  $("curveSelect").value=p.house_curve||"Flat"; loadCurve();
+  const stamp=Date.now(); $("leftAnalysis").src=p.ready?`/api/profiles/${encodeURIComponent(p.name)}/analysis/left?t=${stamp}`:""; $("rightAnalysis").src=p.ready?`/api/profiles/${encodeURIComponent(p.name)}/analysis/right?t=${stamp}`:"";
+}
+function clamp(value,min,max){ return Math.max(min,Math.min(max,value)); }
+function normalizedPoints(points){
+  return points.map(point=>({
+    frequency:clamp(Number(point.frequency),plot.minFrequency,plot.maxFrequency),
+    gain_db:clamp(Number(point.gain_db),plot.minDb,plot.maxDb)
+  })).filter(point=>Number.isFinite(point.frequency)&&Number.isFinite(point.gain_db)).sort((a,b)=>a.frequency-b.frequency);
+}
+function loadCurve(){ editingCurve=$("curveSelect").value; setCurvePoints(pointsOf(curves[editingCurve])); }
+function setCurvePoints(points){ curvePoints=normalizedPoints(points); curveHistory=[]; selectedPoint=-1; drawChart(); updateUndoButton(); if($("curveValuesDialog").open)drawPointRows(); }
+function readPoints(){ return normalizedPoints(curvePoints); }
+function updateUndoButton(){ if($("undoCurve"))$("undoCurve").disabled=curveHistory.length===0; }
+function rememberCurveState(){
+  const snapshot=structuredClone(curvePoints), signature=JSON.stringify(snapshot);
+  if(curveHistory.length&&JSON.stringify(curveHistory[curveHistory.length-1])===signature)return;
+  curveHistory.push(snapshot); if(curveHistory.length>50)curveHistory.shift(); updateUndoButton();
+}
+function undoCurveEdit(){
+  if(!curveHistory.length)return;
+  curvePoints=curveHistory.pop(); selectedPoint=-1; drawChart(); updateUndoButton();
+  if($("curveValuesDialog").open)drawPointRows();
+}
+function chartX(frequency){ return plot.left+(Math.log10(clamp(frequency,plot.minFrequency,plot.maxFrequency))-Math.log10(plot.minFrequency))/(Math.log10(plot.maxFrequency)-Math.log10(plot.minFrequency))*(plot.right-plot.left); }
+function chartY(db){ return plot.bottom-(clamp(db,plot.minDb,plot.maxDb)-plot.minDb)/(plot.maxDb-plot.minDb)*(plot.bottom-plot.top); }
+function frequencyAt(x){ return 10**(Math.log10(plot.minFrequency)+(x-plot.left)/(plot.right-plot.left)*(Math.log10(plot.maxFrequency)-Math.log10(plot.minFrequency))); }
+function dbAt(y){ return plot.minDb+(plot.bottom-y)/(plot.bottom-plot.top)*(plot.maxDb-plot.minDb); }
+function displayFrequency(frequency){ return frequency>=1000?`${Number((frequency/1000).toFixed(frequency>=10000?0:1))}k`:String(Math.round(frequency)); }
+function snapFrequency(frequency){ const step=frequency<100?1:frequency<1000?5:frequency<10000?25:100; return Math.round(frequency/step)*step; }
+function eventCoordinates(event){
+  const svg=$("curveChart"), screenPoint=svg.createSVGPoint();
+  screenPoint.x=event.clientX; screenPoint.y=event.clientY;
+  const transform=svg.getScreenCTM();
+  if(!transform)return {x:-1,y:-1};
+  const localPoint=screenPoint.matrixTransform(transform.inverse());
+  return {x:localPoint.x,y:localPoint.y};
+}
+function nearestPointIndex(event,maxDistancePixels=24){
+  const svg=$("curveChart"), transform=svg.getScreenCTM(); if(!transform)return -1;
+  let nearest=-1, nearestDistance=maxDistancePixels;
+  curvePoints.forEach((point,index)=>{
+    const local=svg.createSVGPoint(); local.x=chartX(point.frequency); local.y=chartY(point.gain_db);
+    const screen=local.matrixTransform(transform), distance=Math.hypot(event.clientX-screen.x,event.clientY-screen.y);
+    if(distance<=nearestDistance){nearest=index;nearestDistance=distance;}
+  });
+  return nearest;
+}
+function updateReadout(){
+  const point=curvePoints[selectedPoint];
+  $("pointReadout").textContent=point?`${Math.round(point.frequency)} Hz · ${point.gain_db.toFixed(1)} dB`:"No point selected";
+}
+function selectPoint(index){
+  selectedPoint=index;
+  $("curveChart").querySelectorAll(".curve-point").forEach(point=>{
+    const selected=Number(point.dataset.point)===index;
+    point.setAttribute("r",selected?"8":"6");
+    point.setAttribute("stroke",selected?"#fff":"#173b32");
+  });
+  updateReadout();
+}
+function drawChart(){
+  const svg=$("curveChart");
+  const ordered=curvePoints.map((point,index)=>({...point,index})).sort((a,b)=>a.frequency-b.frequency);
+  const yGrid=[-30,-20,-10,0,10,20,30].map(db=>`<line x1="${plot.left}" y1="${chartY(db)}" x2="${plot.right}" y2="${chartY(db)}" stroke="${db===0?'#52656e':'#29353a'}"/><text x="8" y="${chartY(db)+4}" fill="#9eafb5">${db>0?'+':''}${db} dB</text>`).join("");
+  const xGrid=[20,50,100,200,500,1000,2000,5000,10000,20000].map(frequency=>`<line x1="${chartX(frequency)}" y1="${plot.top}" x2="${chartX(frequency)}" y2="${plot.bottom}" stroke="#29353a"/><text x="${chartX(frequency)}" y="282" text-anchor="middle" fill="#9eafb5">${displayFrequency(frequency)}</text>`).join("");
+  const path=ordered.map(point=>`${chartX(point.frequency)},${chartY(point.gain_db)}`).join(" ");
+  const dots=ordered.map(point=>`<circle class="curve-point" data-point="${point.index}" cx="${chartX(point.frequency)}" cy="${chartY(point.gain_db)}" r="${point.index===selectedPoint?8:6}" fill="#6bd4b3" stroke="${point.index===selectedPoint?'#fff':'#173b32'}" stroke-width="2"><title>${Math.round(point.frequency)} Hz, ${point.gain_db.toFixed(1)} dB</title></circle>`).join("");
+  svg.innerHTML=`${yGrid}${xGrid}<rect x="${plot.left}" y="${plot.top}" width="${plot.right-plot.left}" height="${plot.bottom-plot.top}" fill="none" stroke="#52656e"/><polyline points="${path}" fill="none" stroke="#6bd4b3" stroke-width="3" stroke-linejoin="round"/>${dots}`;
+  updateReadout();
+}
+function removePoint(index){
+  if(curvePoints.length<=2){$("pointReadout").textContent="A curve needs at least two points";return;}
+  rememberCurveState();
+  curvePoints.splice(index,1); selectedPoint=-1; drawChart(); if($("curveValuesDialog").open)drawPointRows();
+}
+function addPoint(frequency=1000,gainDb=0){
+  const snappedFrequency=snapFrequency(frequency), snappedGain=Math.round(gainDb*10)/10;
+  const existing=curvePoints.findIndex(point=>point.frequency===snappedFrequency);
+  if(existing>=0){selectedPoint=existing;drawChart();return;}
+  rememberCurveState();
+  curvePoints.push({frequency:snappedFrequency,gain_db:snappedGain});
+  curvePoints=normalizedPoints(curvePoints); selectedPoint=curvePoints.findIndex(point=>point.frequency===snappedFrequency&&point.gain_db===snappedGain);
+  drawChart(); if($("curveValuesDialog").open)drawPointRows();
+}
+function movePointFromEvent(index,event){
+  const position=eventCoordinates(event); if(position.x<plot.left||position.x>plot.right||position.y<plot.top||position.y>plot.bottom)return;
+  const ordered=curvePoints.map((point,original)=>({...point,original})).sort((a,b)=>a.frequency-b.frequency), orderIndex=ordered.findIndex(point=>point.original===index);
+  const lower=orderIndex>0?ordered[orderIndex-1].frequency+0.01:plot.minFrequency;
+  const upper=orderIndex<ordered.length-1?ordered[orderIndex+1].frequency-0.01:plot.maxFrequency;
+  curvePoints[index]={frequency:clamp(snapFrequency(frequencyAt(position.x)),lower,upper),gain_db:clamp(Math.round(dbAt(position.y)*10)/10,plot.minDb,plot.maxDb)};
+  selectedPoint=index; drawChart();
+}
+function drawPointRows(){
+  const body=$("pointRows"); body.innerHTML="";
+  curvePoints.forEach((point,index)=>{
+    const row=document.createElement("tr"); row.innerHTML=`<td><input aria-label="Frequency" type="number" min="20" max="20000" step="1" value="${Number(point.frequency.toFixed(2))}"></td><td><input aria-label="Preferred level" type="number" min="-30" max="30" step="0.1" value="${point.gain_db.toFixed(1)}"></td><td><button class="danger">Remove</button></td>`;
+    const [frequency,gain]=row.querySelectorAll("input");
+    frequency.onfocus=rememberCurveState; gain.onfocus=rememberCurveState;
+    frequency.oninput=()=>{const value=Number(frequency.value);if(Number.isFinite(value)){curvePoints[index].frequency=clamp(value,plot.minFrequency,plot.maxFrequency);selectedPoint=index;drawChart();}};
+    gain.oninput=()=>{const value=Number(gain.value);if(Number.isFinite(value)){curvePoints[index].gain_db=clamp(value,plot.minDb,plot.maxDb);selectedPoint=index;drawChart();}};
+    row.querySelector("button").onclick=()=>removePoint(index);
+    body.append(row);
+  });
+}
+async function work(message, fn){ try{setBusy(message);await fn();await refresh(selectedProfile);setBusy();}catch(error){setBusy();fail(error);} }
+
+const curveChart=$("curveChart");
+curveChart.addEventListener("pointerdown",event=>{
+  const point=event.target.closest?.(".curve-point"); if(!point)return;
+  if(event.button!==0)return;
+  event.preventDefault(); const index=Number(point.dataset.point);
+  draggingPoint=index; dragStart={x:event.clientX,y:event.clientY,moved:false};
+  curveChart.setPointerCapture(event.pointerId); selectPoint(index);
+});
+curveChart.addEventListener("pointermove",event=>{
+  if(draggingPoint===null||!dragStart)return;
+  if(!dragStart.moved&&Math.hypot(event.clientX-dragStart.x,event.clientY-dragStart.y)<4)return;
+  if(!dragStart.moved){rememberCurveState();dragStart.moved=true;}
+  movePointFromEvent(draggingPoint,event);
+});
+function finishPointDrag(event){
+  if(draggingPoint===null)return;
+  const moved=dragStart?.moved; draggingPoint=null; dragStart=null;
+  if(curveChart.hasPointerCapture(event.pointerId))curveChart.releasePointerCapture(event.pointerId);
+  if($("curveValuesDialog").open)drawPointRows();
+  if(moved){suppressChartClick=true;setTimeout(()=>{suppressChartClick=false},0);}
+}
+curveChart.addEventListener("pointerup",finishPointDrag);
+curveChart.addEventListener("pointercancel",finishPointDrag);
+curveChart.addEventListener("click",event=>{
+  if(suppressChartClick||event.target.closest?.(".curve-point"))return;
+  const nearest=nearestPointIndex(event);
+  if(nearest>=0){selectPoint(nearest);curveChart.focus();return;}
+  const position=eventCoordinates(event);
+  if(position.x>=plot.left&&position.x<=plot.right&&position.y>=plot.top&&position.y<=plot.bottom)addPoint(frequencyAt(position.x),dbAt(position.y));
+});
+curveChart.addEventListener("dblclick",event=>{
+  event.preventDefault(); event.stopPropagation();
+  const point=event.target.closest?.(".curve-point"), index=point?Number(point.dataset.point):nearestPointIndex(event);
+  if(index<0)return;
+  suppressChartClick=true; removePoint(index); setTimeout(()=>{suppressChartClick=false},0);
+});
+curveChart.addEventListener("contextmenu",event=>{
+  const point=event.target.closest?.(".curve-point"); if(!point)return;
+  event.preventDefault(); removePoint(Number(point.dataset.point));
+});
+curveChart.addEventListener("keydown",event=>{
+  if((event.key==="Delete"||event.key==="Backspace")&&selectedPoint>=0){event.preventDefault();removePoint(selectedPoint)}
+});
+
+$("profileSelect").onchange=()=>{selectedProfile=$("profileSelect").value;renderProfile()};
+$("newProfile").onclick=async()=>{const name=prompt("Name this sound system or location");if(name)await work("Creating profile…",async()=>{await api("/api/profiles",{method:"POST",body:JSON.stringify({name})});selectedProfile=name})};
+$("activateProfile").onclick=()=>work("Activating correction…",()=>api(`/api/profiles/${encodeURIComponent(selectedProfile)}/activate`,{method:"POST"}));
+$("correctionMode").onclick=()=>work("Selecting correction…",()=>api("/api/playback-mode",{method:"POST",body:JSON.stringify({mode:"correction"})}));
+$("passthroughMode").onclick=()=>work("Selecting pass-through…",()=>api("/api/playback-mode",{method:"POST",body:JSON.stringify({mode:"passthrough"})}));
+$("record").onclick=()=>work("Recording left and right chirps (about 20 seconds)…",()=>api(`/api/profiles/${encodeURIComponent(selectedProfile)}/record`,{method:"POST"}));
+$("clear").onclick=()=>{if(confirm("Delete all measurement WAVs for this profile?"))work("Clearing recordings…",()=>api(`/api/profiles/${encodeURIComponent(selectedProfile)}/recordings`,{method:"DELETE"}))};
+$("analyse").onclick=()=>work("Analysing measurements and building filters…",()=>api(`/api/profiles/${encodeURIComponent(selectedProfile)}/analyse`,{method:"POST"}));
+$("saveSettings").onclick=()=>work("Saving settings…",()=>api(`/api/profiles/${encodeURIComponent(selectedProfile)}`,{method:"PUT",body:JSON.stringify({correction:Object.fromEntries(correctionFields.map(name=>[name,Number($(name).value)]))})}));
+$("curveSelect").onchange=loadCurve;
+$("addPoint").onclick=()=>addPoint(1000,0);
+$("undoCurve").onclick=undoCurveEdit;
+$("curveValues").onclick=()=>{drawPointRows();$("curveValuesDialog").showModal()};
+$("closeCurveValues").onclick=()=>{curvePoints=normalizedPoints(curvePoints);drawChart();$("curveValuesDialog").close()};
+$("newCurve").onclick=()=>{
+  const name=prompt("New curve name")?.trim(); if(!name)return;
+  if(curves[name]){alert("That curve already exists. It has been opened instead.");$("curveSelect").value=name;loadCurve();return;}
+  editingCurve=name; const option=document.createElement("option"); option.value=name; option.textContent=`${name} (new)`;
+  $("curveSelect").append(option); $("curveSelect").value=name; setCurvePoints([{frequency:20,gain_db:0},{frequency:20000,gain_db:0}]);
+};
+$("saveCurve").onclick=async()=>{
+  try{
+    const points=readPoints();
+    if(points.length<2||new Set(points.map(point=>point.frequency)).size<2)throw new Error("A house curve needs at least two different frequencies");
+    setBusy("Saving house curve…");
+    await api(`/api/curves/${encodeURIComponent(editingCurve)}`,{method:"PUT",body:JSON.stringify({points})});
+    await refresh(selectedProfile); $("curveSelect").value=editingCurve; loadCurve(); setBusy();
+  }catch(error){setBusy();fail(error)}
+};
+$("deleteCurve").onclick=()=>{if(confirm(`Delete ${editingCurve}?`))work("Deleting curve…",()=>api(`/api/curves/${encodeURIComponent(editingCurve)}`,{method:"DELETE"}))};
+$("assignCurve").onclick=()=>work("Rendering and activating correction…",()=>api(`/api/profiles/${encodeURIComponent(selectedProfile)}/curve`,{method:"POST",body:JSON.stringify({curve:editingCurve})}));
+
+$("hardwareButton").onclick=async()=>{try{const data=await api("/api/hardware"),r=data.config.recording;$("captureDevice").value=r.capture_device||"";$("playbackDevice").value=r.playback_device||"";$("mixerCard").value=r.mixer_card||"";$("mixerControl").value=r.mixer_control||"";$("measurementLevel").value=r.measurement_level_percent;$("preRoll").value=r.pre_roll_seconds;$("hardwareList").textContent=`CAPTURE\n${data.capture}\n\nPLAYBACK\n${data.playback}`;$("hardwareDialog").showModal()}catch(error){fail(error)}};
+$("closeHardware").onclick=()=>$("hardwareDialog").close();
+$("saveHardware").onclick=async()=>{try{await api("/api/config",{method:"PUT",body:JSON.stringify({recording:{capture_device:$("captureDevice").value,playback_device:$("playbackDevice").value,mixer_card:$("mixerCard").value,mixer_control:$("mixerControl").value,measurement_level_percent:Number($("measurementLevel").value),pre_roll_seconds:Number($("preRoll").value)}})});$("hardwareDialog").close()}catch(error){fail(error)}};
+refresh().catch(fail);
+</script>
+</body>
+</html>

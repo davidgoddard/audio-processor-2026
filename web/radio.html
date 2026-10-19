@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Internet radio</title>
+  <style>
+    :root{color-scheme:dark;--bg:#101416;--panel:#192025;--line:#334047;--text:#ecf2f3;--muted:#9eafb5;--accent:#6bd4b3}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.45 system-ui,sans-serif}main{width:min(760px,92vw);margin:35px auto}.panel{padding:22px;background:var(--panel);border:1px solid var(--line);border-radius:14px}.top,.controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.top h1{margin-right:auto}button,a,select,input{font:inherit;color:var(--text);background:#222c31;border:1px solid #46565e;border-radius:8px;padding:10px 12px}button,a{cursor:pointer;text-decoration:none}button:hover,a:hover{border-color:var(--accent)}button.primary{background:#176f5a;border-color:var(--accent)}select{width:100%;margin:15px 0}.status{color:var(--muted)}input[type=range]{flex:1;min-width:220px}
+  </style>
+</head>
+<body><main><section class="panel">
+  <div class="top"><h1>Internet radio</h1><a href="/">Room correction</a></div>
+  <label>Station<select id="stations"></select></label>
+  <div class="controls"><button id="play" class="primary">Play</button><button id="stop">Stop</button><span id="now" class="status">Stopped</span></div>
+  <div class="controls"><label for="volume">Volume</label><input id="volume" type="range" min="0" max="100"><output id="volumeValue"></output></div>
+  <p class="status">Radio audio continues through BruteFIR, so the correction/pass-through switch on the main page applies here too.</p>
+  <p id="error" class="status"></p>
+</section></main>
+<script>
+const $=id=>document.getElementById(id);let timer,actionBusy=false;
+async function api(url,options={}){const response=await fetch(url,{headers:{"Content-Type":"application/json"},...options}),body=await response.json().catch(()=>({}));if(!response.ok)throw new Error(body.error||response.statusText);return body}
+function show(state){$("now").textContent=state.active?`Playing ${state.title||state.station}`:"Stopped";$("volume").value=state.volume;$("volumeValue").textContent=state.volume;$("error").textContent=state.error||""}
+function setActionBusy(value){actionBusy=value;$("play").disabled=value;$("stop").disabled=value;$("stations").disabled=value;$("now").textContent=value?"Working…":$("now").textContent}
+async function radioAction(task){if(actionBusy)return;try{setActionBusy(true);show(await task())}catch(error){$("error").textContent=error.message}finally{setActionBusy(false)}}
+async function init(){try{const [stations,state]=await Promise.all([api("/api/radio/stations"),api("/api/radio/status")]);$("stations").innerHTML=stations.map(s=>`<option>${s.name}</option>`).join("");if(state.station)$("stations").value=state.station;show(state);timer=setInterval(async()=>{try{show(await api("/api/radio/status"))}catch(error){$("error").textContent=error.message}},3000)}catch(error){$("error").textContent=error.message}}
+$("play").onclick=()=>radioAction(()=>api("/api/radio/play",{method:"POST",body:JSON.stringify({station:$("stations").value,volume:Number($("volume").value)})}));
+$("stop").onclick=()=>radioAction(()=>api("/api/radio/stop",{method:"POST"}));
+let volumeTimer;$("volume").oninput=()=>{$("volumeValue").textContent=$("volume").value;clearTimeout(volumeTimer);volumeTimer=setTimeout(async()=>{try{show(await api("/api/radio/volume",{method:"POST",body:JSON.stringify({volume:Number($("volume").value)})}))}catch(error){$("error").textContent=error.message}},250)};
+init();
+</script></body></html>
