@@ -100,7 +100,7 @@ class DspTests(unittest.TestCase):
         peak_db = 20 * np.log10(np.max(np.abs(spectrum[audible])))
         self.assertAlmostEqual(peak_db, 12.0, delta=0.01)
 
-    def test_output_headroom_is_bounded_by_brutefir_safety_policy(self):
+    def test_output_headroom_is_bounded_by_full_scale_policy(self):
         with self.assertRaisesRegex(ValueError, "output_headroom_db"):
             CorrectionSettings(output_headroom_db=-20.1).validate()
 

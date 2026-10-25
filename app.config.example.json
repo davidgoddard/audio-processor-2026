@@ -11,22 +11,23 @@
     "mixer_control": "PCM",
     "measurement_level_percent": 80
   },
-  "brutefir": {
+  "camilladsp": {
     "enabled": true,
     "host": "127.0.0.1",
-    "port": 3500,
-    "left_filter": "drc_l",
-    "right_filter": "drc_r",
-    "flat_coefficient": "flat",
-    "left_passthrough_coefficient": "left_passthrough",
-    "right_passthrough_coefficient": "right_passthrough",
-    "left_coefficient": "left_convolver",
-    "right_coefficient": "right_convolver",
-    "live_left_raw": "impulse-left.raw",
-    "live_right_raw": "impulse-right.raw",
-    "live_left_passthrough_raw": "passthrough-left.raw",
-    "live_right_passthrough_raw": "passthrough-right.raw",
-    "restart_service": "brutefir"
+    "port": 1234,
+    "binary": "/usr/local/bin/camilladsp",
+    "config_file": "/home/pi/camilladsp/config.json",
+    "capture_device": "hw:Loopback,1,0",
+    "playback_device": "hw:CODEC,0,0",
+    "chunksize": 1024,
+    "queuelimit": 2,
+    "target_level": 2048,
+    "adjust_period": 3,
+    "live_left_wav": "impulse-left.wav",
+    "live_right_wav": "impulse-right.wav",
+    "live_left_passthrough_wav": "passthrough-left.wav",
+    "live_right_passthrough_wav": "passthrough-right.wav",
+    "restart_service": "camilladsp.service"
   },
   "radio": {
     "alsa_device": "streamer_out",

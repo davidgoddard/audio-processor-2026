@@ -4,7 +4,7 @@ This Raspberry Pi application measures a stereo sound system with a known
 logarithmic chirp, estimates the repeatable room/loudspeaker magnitude response,
 creates independent left and right correction FIRs, combines them with a named
 listening-preference or “house” curve, and loads the final filters into
-BruteFIR. It also manages several competing audio sources: USB analogue input,
+CamillaDSP. It also manages several competing audio sources: USB analogue input,
 AirPlay, UPnP/MPD, and internet radio.
 
 This document is both:
@@ -16,7 +16,7 @@ This document is both:
 
 - Browser-driven stereo room measurement using a known logarithmic sweep.
 - Robust response estimation across multiple microphone positions.
-- Bounded, smoothed, minimum-phase FIR generation for BruteFIR.
+- Bounded, smoothed, minimum-phase FIR generation for CamillaDSP.
 - Named house curves and level-matched correction/pass-through comparison.
 - Source arbitration for USB audio, AirPlay, UPnP/MPD, and internet radio.
 - Reproducible analysis plots plus synthetic DSP tests.
@@ -24,7 +24,7 @@ This document is both:
 ## Quick start
 
 The application is intended to run on a Raspberry Pi with the ALSA devices,
-BruteFIR configuration, and source services described below. Clone it into the
+CamillaDSP configuration, and source services described below. Clone it into the
 path expected by the supplied service examples, install the dependencies, and
 create the device-local configuration:
 
@@ -38,8 +38,8 @@ npm start
 ```
 
 Open `http://<pi-hostname>:3000/`. Before making a measurement, adapt
-`app.config.json` to the Pi's ALSA devices, mixer control, BruteFIR coefficient
-names, and systemd service names. Runtime measurements, active filters, and
+`app.config.json` to the Pi's ALSA devices, mixer control, CamillaDSP devices,
+and systemd service name. Runtime measurements, active filters, and
 device-local state are deliberately excluded from Git.
 
 ## Contents
@@ -52,7 +52,7 @@ device-local state are deliberately excluded from Git.
 - [DSP algorithm in detail](#dsp-algorithm-in-detail)
 - [House curves and filter regeneration](#house-curves-and-filter-regeneration)
 - [Worked example](#worked-example)
-- [BruteFIR output and verification](#brutefir-output-and-verification)
+- [CamillaDSP output and verification](#camilladsp-output-and-verification)
 - [Web workflow](#web-workflow)
 - [Configuration reference](#configuration-reference)
 - [Code and profile layout](#code-and-profile-layout)
@@ -66,9 +66,11 @@ device-local state are deliberately excluded from Git.
 
 ### The common corrected audio path
 
-All normal sources feed the ALSA device `streamer_out`. BruteFIR reads its
-corresponding loopback capture device, applies the currently selected
-coefficient to each channel, and writes to the physical USB DAC.
+All normal sources feed the ALSA device `streamer_out`. CamillaDSP reads its
+corresponding loopback capture device, applies the currently selected FIR to
+each channel, and writes to the physical USB DAC. Its rate-adjust controller
+keeps the DAC buffer near a fixed target so independent clocks cannot
+accumulate delay.
 
 ```mermaid
 flowchart LR
@@ -77,27 +79,25 @@ flowchart LR
     MPD[UPnP / MPD] --> SO
     RADIO[Internet radio / mpv] --> SO
     AF --> SO
-    SO --> BF[BruteFIR]
-    BF -->|drc_l| L[DAC left]
-    BF -->|drc_r| R[DAC right]
+    SO --> CD[CamillaDSP + clock-rate control]
+    CD -->|left FIR| L[DAC left]
+    CD -->|right FIR| R[DAC right]
     L --> LS[Left speaker]
     R --> RS[Right speaker]
 ```
 
-The two BruteFIR modes use the same route:
+The two CamillaDSP modes use the same route:
 
-- **Current correction:** `drc_l` uses `left_convolver` and `drc_r` uses
-  `right_convolver`.
-- **Pass-through (level matched):** `drc_l` uses `left_passthrough` and
-  `drc_r` uses `right_passthrough`. Each is a per-profile scaled Dirac pulse:
+- **Current correction:** uses the active profile's left and right correction WAVs.
+- **Pass-through (level matched):** uses the active profile's left and right
+  pass-through WAVs. Each is a per-profile scaled Dirac pulse:
   it applies no equalization, but matches the corresponding correction FIR's
   reference-band gain.
 
-Switching coefficients with BruteFIR's `cfc` command gives a more meaningful
-A/B test than bypassing the complete audio route, because ALSA routing,
-BruteFIR latency, and the remaining gain structure are shared. The original
-built-in unity `flat` coefficient remains in the BruteFIR configuration as an
-unmatched diagnostic fallback; the normal web A/B control does not select it.
+The web app atomically writes and validates a complete CamillaDSP configuration,
+then reloads it with SIGHUP. The process remains running and the ALSA route,
+latency, rate adjustment, and gain structure remain shared for a meaningful A/B
+comparison.
 
 ### Source priority and USB-input fallback
 
@@ -139,10 +139,11 @@ The relevant installed files are outside this repository:
 
 ```text
 /etc/systemd/system/adc-forwarder.service
+/etc/systemd/system/camilladsp.service
 /etc/systemd/system/mpd-router.service
 /etc/shairport-sync.conf
 /usr/local/bin/mpd-router.sh
-/home/pi/brutefir.conf
+/home/pi/camilladsp/config.json
 ```
 
 AirPlay and MPD have independent event hooks; normal operation assumes the user
@@ -519,7 +520,7 @@ At the defaults:
 ```
 
 This provides useful control near 30 Hz while remaining inexpensive for
-BruteFIR.
+CamillaDSP.
 
 ### 14. Apply shared stereo output headroom
 
@@ -532,9 +533,9 @@ either channel from 20 Hz to the audible upper bound sets one shared scale:
 
 With the default `output_headroom_db=-12`, the FIR is allowed to reach `+12 dB`
 so large positive house targets do not lower the rest of the signal as much.
-This deliberately accepts possible output clipping: the live BruteFIR
-`safety_limit` is +20 dB, leaving 8 dB between the renderer's peak and the
-level at which BruteFIR aborts. Use a non-negative value when peak-safe output
+This deliberately accepts possible output clipping. CamillaDSP performs the
+convolution in floating point, but samples outside full scale clip when they
+are converted for the S16 DAC. Use a non-negative value when peak-safe output
 is required. The exact same scalar is applied to both
 channels: a large correction peak on one side can no longer shift the stereo
 image by attenuating only that FIR. Frequency-specific left/right corrections
@@ -543,9 +544,8 @@ remain independent.
 The room boost limit is applied before the house curve is added, so their
 combined peak can be larger than `max_boost_db`.
 
-BruteFIR has additional configured output attenuation. Gain safety is a
-frequency-domain property; normalizing the largest impulse coefficient to one
-does not guarantee safe convolution gain.
+Gain safety is a frequency-domain property; normalizing the largest impulse
+coefficient to one does not guarantee safe convolution gain.
 
 ### 15. Build a level-matched pass-through
 
@@ -614,7 +614,7 @@ destructively convolved onto them.
 
 ### Why switching a curve regenerates the final FIR
 
-There is one final BruteFIR RAW file per side for the selected profile/curve.
+There is one final playback FIR per side for the selected profile/curve.
 When a curve changes, the application regenerates that final 4,096-tap FIR from
 the stored measurement:
 
@@ -624,7 +624,7 @@ flowchart LR
     H[New house curve] --> T[New total target]
     I --> T
     T --> P[Minimum-phase + truncate + headroom]
-    P --> R[New final RAW]
+    P --> R[New final WAV + RAW]
 ```
 
 So, technically, the complete **final FIR** is rendered again. However:
@@ -632,7 +632,7 @@ So, technically, the complete **final FIR** is rendered again. However:
 - no chirp is replayed;
 - no WAV recording is re-read or aligned;
 - no transfer function is re-estimated;
-- no previous RAW is used as the source;
+- no previous rendered FIR is used as the source;
 - curves never accumulate on top of one another;
 - the room analysis remains unchanged and reusable.
 
@@ -642,7 +642,7 @@ a zero-phase house magnitude onto an already truncated FIR and truncating again
 can create non-causal wraparound and lose part of the requested curve.
 
 The current implementation renders in seconds and then requires profile
-activation to copy the new RAW files to the live BruteFIR paths. A future cache
+activation to copy the new WAV files to the live CamillaDSP paths. A future cache
 could pre-render `profile × house-curve` combinations for instant switching,
 but those cached RAW files would still be derived independently from the same
 stored measurement.
@@ -696,13 +696,12 @@ Most energy is near time zero because this is a minimum-phase equalizer. It is
 not the measured acoustic impulse response, which would include propagation
 delay and long reflections.
 
-## BruteFIR output and verification
+## CamillaDSP output and verification
 
 Each profile contains:
 
 - `impulse-left.wav`, `impulse-right.wav`: floating-point inspection files;
-- `impulse-left.raw`, `impulse-right.raw`: signed 32-bit little-endian BruteFIR
-  coefficients;
+- `impulse-left.raw`, `impulse-right.raw`: legacy signed 32-bit renderings;
 - `passthrough-left.wav/raw`, `passthrough-right.wav/raw`: level-matched scaled
   Dirac coefficients for transparent A/B comparison;
 - `analysis-left/right.png`: verified result plots;
@@ -710,9 +709,9 @@ Each profile contains:
   `bypass_reference_gain_db`;
 - `measurement-left/right.npz`: reusable analysed room data.
 
-Here, **RAW describes the file format, not an unmodified correction**: it is a
-headerless stream of integer FIR coefficients ready for BruteFIR. The RAW and
-WAV files are both final playback filters containing the bounded room
+The WAV files are the active CamillaDSP coefficients. RAW describes a
+headerless stream of integer FIR coefficients retained as a render artifact.
+The RAW and WAV files are both final playback filters containing the bounded room
 correction plus the currently selected house curve. The independent,
 house-curve-free room analysis is the pair of `measurement-*.npz` files.
 
@@ -726,12 +725,12 @@ and is written explicitly as little-endian `int32`.
 
 Activating a profile:
 
-1. copies its two correction and two matched-pass-through RAW files to the live
+1. copies its two correction and two matched-pass-through WAV files to the live
    paths;
 2. updates `currentProfile.json`;
-3. restarts BruteFIR;
-4. waits for control port 3500 to reopen;
-5. selects `left_convolver` and `right_convolver`.
+3. writes and validates `/home/pi/camilladsp/config.json`;
+4. restarts CamillaDSP and waits for the service to become active;
+5. selects correction mode.
 
 ## Web workflow
 
@@ -769,20 +768,20 @@ http://lounge.local:3000/
 3. For precise entry, open **Exact values…**. This table is an alternative view
    of the same points, not a separate curve.
 4. Select **Save curve**, then **Apply**. This renders new final FIRs from stored
-   NPZ data, makes this the active sound-system profile, restarts BruteFIR, and
+   NPZ data, makes this the active sound-system profile, restarts CamillaDSP, and
    selects correction mode.
 5. Inspect the plots.
 
 To change sound systems without changing its assigned curve, select the named
 sound system at the top of the page and select **Activate**. This copies that
-profile's existing filters into the live BruteFIR locations and selects
+profile's existing filters into the live CamillaDSP locations and selects
 correction mode.
 
 ### A/B comparison
 
-Use **Current correction** and **Pass-through (level matched)**. BruteFIR
-crossfades between the correction FIRs and the matched Dirac coefficients, so
-the route and reference-band gain remain comparable. Listen for tonal balance,
+Use **Current correction** and **Pass-through (level matched)**. The app reloads
+CamillaDSP with either the correction FIRs or the matched Dirac coefficients,
+so the route and reference-band gain remain comparable. Listen for tonal balance,
 clarity, imaging, and bass behaviour rather than a simple volume advantage.
 
 ### Internet radio
@@ -874,30 +873,30 @@ set used by radio. On this Pi it contains, in stop order:
 Services are started in reverse order so the USB fallback is available before
 the state watchers and network renderers resume.
 
-### BruteFIR
+### CamillaDSP
 
-BruteFIR host, port, filter names, coefficient names, live RAW paths, and
-systemd service must match `/home/pi/brutefir.conf` exactly.
+CamillaDSP's devices, chunk size, queue limit, target buffer level, live WAV
+paths, configuration path, and service are configured under `camilladsp` in
+`app.config.json`.
 
-The live configuration retains five coefficient sets:
+The production settings use:
 
-| Coefficient | Purpose |
+| Setting | Live value |
 |---|---|
-| `left_convolver` | Active profile's left correction FIR |
-| `right_convolver` | Active profile's right correction FIR |
-| `left_passthrough` | Active profile's level-matched left Dirac |
-| `right_passthrough` | Active profile's level-matched right Dirac |
-| `flat` | Unmatched built-in unity Dirac for diagnostics only |
+| Capture | `hw:Loopback,1,0`, stereo S32_LE |
+| Playback | `hw:CODEC,0,0`, stereo S16_LE |
+| Chunk | 1,024 frames |
+| Queue limit | 2 chunks |
+| Target level | 2,048 frames |
+| Rate adjustment | Enabled using ALSA loopback clock tuning |
 
-The two matched sets use `S32_LE`, `blocks: -1`, and the live files
-`/home/pi/app/passthrough-left.raw` and `passthrough-right.raw`. The filters
-retain `crossfade: true`, so the web A/B switch uses the same smooth coefficient
-change as correction switching.
+The app validates every generated configuration with `camilladsp --check`
+before signalling the running process with SIGHUP.
 
 ## Code and profile layout
 
 ```text
-server.js                         Web/API, routing, recording, radio, BruteFIR
+server.js                         Web/API, routing, recording, radio, CamillaDSP
 processor.py                      Python CLI entry point
 room_correction/
   dsp.py                          DSP algorithms
@@ -915,11 +914,12 @@ house_curves.json                 Named curve library
 radio-stations.json               Radio station list
 chirp_8s_log.wav                  Measurement reference
 uploads/<profile>/                Original recordings and generated results
-impulse-left.raw                  Active BruteFIR left filter
-impulse-right.raw                 Active BruteFIR right filter
-passthrough-left.raw              Active profile's matched left Dirac
-passthrough-right.raw             Active profile's matched right Dirac
+impulse-left.wav                  Active CamillaDSP left filter
+impulse-right.wav                 Active CamillaDSP right filter
+passthrough-left.wav              Active profile's matched left Dirac
+passthrough-right.wav             Active profile's matched right Dirac
 currentProfile.json               Active profile name
+playback-mode.json                Persisted correction/pass-through selection
 ```
 
 Typical profile:
@@ -983,7 +983,7 @@ Required components:
 - Node.js 18+ and Express;
 - `arecord`, `aplay`, and `amixer`;
 - `mpv`;
-- BruteFIR with CLI control enabled.
+- CamillaDSP 4.1 or newer with ALSA and WebSocket support.
 
 Install on the Raspberry Pi, not on a mounted development machine:
 
@@ -1010,7 +1010,7 @@ Useful commands:
 
 ```bash
 sudo systemctl restart roomcorr-web
-systemctl status roomcorr-web brutefir adc-forwarder mpd-router
+systemctl status roomcorr-web camilladsp adc-forwarder mpd-router
 journalctl -u roomcorr-web -n 100 --no-pager
 ```
 
@@ -1032,7 +1032,7 @@ Validation should exist at several levels:
 
 - synthetic unit tests;
 - FFT of the exact saved FIR;
-- BruteFIR load and A/B checks;
+- CamillaDSP configuration validation, load, and A/B checks;
 - an independent post-correction microphone sweep;
 - listening comparisons at matched perceived loudness.
 
@@ -1098,7 +1098,7 @@ Do not automatically raise maximum boost. Try placement or treatment first.
 - Smooth the measurement or curve.
 - Remove close, contradictory curve points.
 - Avoid abrupt changes at correction limits.
-- Increase FIR length only if BruteFIR latency/CPU/configuration permit it.
+- Increase FIR length only if CamillaDSP latency and CPU load permit it.
 
 The actual FIR trace is authoritative.
 
@@ -1111,16 +1111,17 @@ Increase normal playback volume cautiously. Do not normalize individual impulse
 coefficients to full scale or substitute the unmatched unity `flat` coefficient
 for listening comparisons.
 
-### BruteFIR activation fails after restart
+### CamillaDSP activation fails after restart
 
 ```bash
-systemctl status brutefir
-journalctl -u brutefir -n 100 --no-pager
-ss -ltn | grep 3500
+systemctl status camilladsp
+journalctl -u camilladsp -n 100 --no-pager
+ss -ltn | grep 1234
 ```
 
-The server waits for the CLI port to reopen. Filter/coefficient names must match
-the BruteFIR configuration.
+The server validates `/home/pi/camilladsp/config.json` before reload and waits
+for `camilladsp.service` to remain active. Check that all four live WAV files
+exist and that the configured ALSA devices are available.
 
 ### ALSA indexes change
 
@@ -1151,5 +1152,5 @@ Any extension should preserve three properties:
 1. Original recordings remain untouched and reproducible.
 2. Every target is rendered from stored measurement state, never from a
    repeatedly processed old RAW filter.
-3. Analysis verifies the exact finite FIR sent to BruteFIR, not merely an ideal
+3. Analysis verifies the exact finite FIR sent to CamillaDSP, not merely an ideal
    frequency curve.

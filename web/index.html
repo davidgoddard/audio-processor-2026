@@ -62,7 +62,7 @@
     </section>
     <section class="panel">
       <h2>2. Analyse</h2>
-      <p>Median-combine the recordings, estimate the system response, and create verified minimum-phase BruteFIR filters.</p>
+      <p>Median-combine the recordings, estimate the system response, and create verified minimum-phase CamillaDSP filters.</p>
       <button id="analyse" class="primary">Analyse and build filters</button>
       <p id="analysisStatus" class="status"></p>
     </section>
@@ -102,7 +102,7 @@
 
   <section class="panel">
     <h2>Verified result</h2>
-    <p>The dashed/requested response is compared with the FFT of the exact finite filter written to BruteFIR.</p>
+    <p>The dashed/requested response is compared with the FFT of the exact finite filter loaded by CamillaDSP.</p>
     <div class="analysis"><img id="leftAnalysis" alt="Left analysis"><img id="rightAnalysis" alt="Right analysis"></div>
   </section>
 

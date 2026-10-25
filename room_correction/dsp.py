@@ -3,7 +3,7 @@
 The measurement stage estimates only the repeatable magnitude response. Room
 phase and late reverberation are deliberately not inverted because doing so
 from one microphone position is unstable. The final minimum-phase FIR is
-always verified after truncation to the length BruteFIR actually loads.
+always verified after truncation to the length CamillaDSP actually loads.
 """
 
 from __future__ import annotations

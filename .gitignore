@@ -9,8 +9,11 @@ app.config.json
 currentProfile.json
 radio-settings.json
 volume.json
+playback-mode.json
 
 # Measurements and generated live filters
 uploads/
 impulse-*.raw
 passthrough-*.raw
+impulse-*.wav
+passthrough-*.wav

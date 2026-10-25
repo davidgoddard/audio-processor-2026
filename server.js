@@ -16,6 +16,7 @@ const ACTIVE_FILE = path.join(ROOT, "currentProfile.json");
 const CURVES_FILE = path.join(ROOT, "house_curves.json");
 const STATIONS_FILE = path.join(ROOT, "radio-stations.json");
 const RADIO_SETTINGS_FILE = path.join(ROOT, "radio-settings.json");
+const PLAYBACK_MODE_FILE = path.join(ROOT, "playback-mode.json");
 const VOLUME_FILE = path.join(ROOT, "volume.json");
 const RADIO_SOCKET = "/tmp/room-correction-radio.sock";
 const RADIO_PID_FILE = "/tmp/room-correction-radio.pid";
@@ -32,8 +33,9 @@ const DEFAULT_CORRECTION = {
   transition_octaves: 0.5,
   response_tail_seconds: 0.5,
   regularization_db: -80,
-  // Negative headroom deliberately permits limited BruteFIR overload.  The
-  // live BruteFIR safety_limit is +20 dB, so +12 dB leaves an 8 dB margin.
+  // Negative headroom deliberately permits limited full-scale overload in the
+  // rendered FIR. CamillaDSP uses floating-point processing and clips only
+  // when converting to the S16 output device, so use this setting cautiously.
   output_headroom_db: -12,
   bypass_match_low_hz: 500,
   bypass_match_high_hz: 2000,
@@ -156,8 +158,8 @@ async function profileSummary(name) {
     ...profile,
     recordings: files.filter(file => /^recording-.*(?:left|_L)\.wav$/i.test(file)).length,
     analysed: files.includes("measurement-left.npz") && files.includes("measurement-right.npz"),
-    ready: files.includes("impulse-left.raw") && files.includes("impulse-right.raw")
-      && files.includes("passthrough-left.raw") && files.includes("passthrough-right.raw"),
+    ready: files.includes("impulse-left.wav") && files.includes("impulse-right.wav")
+      && files.includes("passthrough-left.wav") && files.includes("passthrough-right.wav"),
   };
 }
 
@@ -185,68 +187,93 @@ function wavDuration(file) {
   return dataSize / byteRate;
 }
 
-async function brutefir(command) {
-  const config = (await getConfig()).brutefir;
-  if (!config.enabled) return "disabled";
-  return new Promise((resolve, reject) => {
-    const socket = net.createConnection({ host: config.host, port: config.port });
-    let response = "", settled = false;
-    const finish = error => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      socket.destroy();
-      error ? reject(error) : resolve(response.trim());
-    };
-    const timeout = setTimeout(() => finish(new Error("BruteFIR command timed out")), 2500);
-    socket.on("error", finish);
-    socket.on("data", data => { response += data.toString(); });
-    socket.on("connect", () => socket.end(`${command.replace(/;+$/, "")}; quit\n`));
-    socket.on("close", () => finish());
-  });
+function camillaConfiguration(config, mode) {
+  const cdsp = config.camilladsp;
+  const passthrough = mode === "passthrough";
+  return {
+    devices: {
+      samplerate: Number(config.sample_rate),
+      chunksize: Number(cdsp.chunksize),
+      queuelimit: Number(cdsp.queuelimit),
+      target_level: Number(cdsp.target_level),
+      adjust_period: Number(cdsp.adjust_period),
+      enable_rate_adjust: true,
+      capture: {
+        type: "Alsa", channels: 2, device: cdsp.capture_device, format: "S32_LE",
+      },
+      playback: {
+        type: "Alsa", channels: 2, device: cdsp.playback_device, format: "S16_LE",
+      },
+    },
+    filters: {
+      left_fir: {
+        type: "Conv",
+        parameters: { type: "Wav", filename: path.resolve(ROOT, passthrough ? cdsp.live_left_passthrough_wav : cdsp.live_left_wav), channel: 0 },
+      },
+      right_fir: {
+        type: "Conv",
+        parameters: { type: "Wav", filename: path.resolve(ROOT, passthrough ? cdsp.live_right_passthrough_wav : cdsp.live_right_wav), channel: 0 },
+      },
+    },
+    mixers: {},
+    pipeline: [
+      { type: "Filter", channels: [0], names: ["left_fir"] },
+      { type: "Filter", channels: [1], names: ["right_fir"] },
+    ],
+  };
 }
 
-async function setPlaybackMode(mode) {
-  const bf = (await getConfig()).brutefir;
-  if (!['passthrough', 'correction'].includes(mode)) throw Object.assign(new Error("Invalid mode"), { status: 400 });
-  if (mode === "passthrough") {
-    await brutefir(`cfc "${bf.left_filter}" "${bf.left_passthrough_coefficient}"; cfc "${bf.right_filter}" "${bf.right_passthrough_coefficient}"`);
-  } else {
-    await brutefir(`cfc "${bf.left_filter}" "${bf.left_coefficient}"; cfc "${bf.right_filter}" "${bf.right_coefficient}"`);
-  }
-  playbackMode = mode;
-  return mode;
-}
-
-async function restartBrutefir() {
-  const bf = (await getConfig()).brutefir;
-  if (!bf.restart_service) return;
-  await run("sudo", ["systemctl", "restart", bf.restart_service]);
+async function waitForCamilla(config) {
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
     try {
-      await new Promise((resolve, reject) => {
-        const socket = net.createConnection({ host: bf.host, port: bf.port });
-        const timeout = setTimeout(() => { socket.destroy(); reject(new Error("not ready")); }, 300);
-        socket.once("connect", () => { clearTimeout(timeout); socket.destroy(); resolve(); });
-        socket.once("error", reject);
-      });
+      await run("systemctl", ["is-active", "--quiet", config.restart_service]);
+      await sleep(150);
       return;
     } catch { await sleep(150); }
   }
-  throw new Error("BruteFIR did not reopen its control port after restart");
+  throw new Error("CamillaDSP did not become ready");
+}
+
+async function writeCamillaConfiguration(mode) {
+  const config = await getConfig();
+  const cdsp = config.camilladsp;
+  if (!cdsp.enabled) return config;
+  await writeJson(cdsp.config_file, camillaConfiguration(config, mode));
+  await run(cdsp.binary, ["--check", cdsp.config_file]);
+  return config;
+}
+
+async function setPlaybackMode(mode) {
+  if (!['passthrough', 'correction'].includes(mode)) throw Object.assign(new Error("Invalid mode"), { status: 400 });
+  const config = await writeCamillaConfiguration(mode);
+  if (config.camilladsp.enabled) {
+    await run("sudo", ["systemctl", "kill", "-s", "HUP", config.camilladsp.restart_service]);
+    await waitForCamilla(config.camilladsp);
+  }
+  playbackMode = mode;
+  await writeJson(PLAYBACK_MODE_FILE, { mode });
+  return mode;
+}
+
+async function restartCamilla(mode = playbackMode) {
+  const config = await writeCamillaConfiguration(mode);
+  if (!config.camilladsp.enabled || !config.camilladsp.restart_service) return;
+  await run("sudo", ["systemctl", "restart", config.camilladsp.restart_service]);
+  await waitForCamilla(config.camilladsp);
 }
 
 async function activateProfile(name) {
   const dir = profileDir(name);
   const config = await getConfig();
-  await fs.copyFile(path.join(dir, "impulse-left.raw"), path.resolve(ROOT, config.brutefir.live_left_raw));
-  await fs.copyFile(path.join(dir, "impulse-right.raw"), path.resolve(ROOT, config.brutefir.live_right_raw));
-  await fs.copyFile(path.join(dir, "passthrough-left.raw"), path.resolve(ROOT, config.brutefir.live_left_passthrough_raw));
-  await fs.copyFile(path.join(dir, "passthrough-right.raw"), path.resolve(ROOT, config.brutefir.live_right_passthrough_raw));
+  await fs.copyFile(path.join(dir, "impulse-left.wav"), path.resolve(ROOT, config.camilladsp.live_left_wav));
+  await fs.copyFile(path.join(dir, "impulse-right.wav"), path.resolve(ROOT, config.camilladsp.live_right_wav));
+  await fs.copyFile(path.join(dir, "passthrough-left.wav"), path.resolve(ROOT, config.camilladsp.live_left_passthrough_wav));
+  await fs.copyFile(path.join(dir, "passthrough-right.wav"), path.resolve(ROOT, config.camilladsp.live_right_passthrough_wav));
   await writeJson(ACTIVE_FILE, { name });
-  await restartBrutefir();
-  await setPlaybackMode("correction");
+  playbackMode = "correction";
+  await writeJson(PLAYBACK_MODE_FILE, { mode: playbackMode });
+  await restartCamilla(playbackMode);
 }
 
 async function systemctl(action, services) {
@@ -320,13 +347,15 @@ async function recordPair(name) {
   const wasRadio = radioState.active ? { ...radioState } : null;
   if (wasRadio) await stopRadio({ resumeSources: false });
   await suspendSourceServices();
-  await setPlaybackMode("passthrough");
+  await run("sudo", ["systemctl", "stop", config.camilladsp.restart_service]);
   try {
     await recordSide(path.join(dir, `recording-${number}-left.wav`), "left", config);
     await recordSide(path.join(dir, `recording-${number}-right.wav`), "right", config);
   } finally {
     await restoreBalance(config).catch(error => log(error.message));
-    await setPlaybackMode("correction").catch(error => log(error.message));
+    playbackMode = "correction";
+    await writeJson(PLAYBACK_MODE_FILE, { mode: playbackMode }).catch(error => log(error.message));
+    await restartCamilla(playbackMode).catch(error => log(error.message));
     if (wasRadio) {
       await playRadio(wasRadio.station, wasRadio.volume).catch(async error => {
         log(error.message);
@@ -651,6 +680,8 @@ app.use((error, _req, res, _next) => {
 async function start() {
   await fs.mkdir(UPLOADS, { recursive: true });
   const config = await getConfig();
+  const savedMode = (await readJson(PLAYBACK_MODE_FILE, { mode: "correction" })).mode;
+  playbackMode = ["correction", "passthrough"].includes(savedMode) ? savedMode : "correction";
   const radioSettings = await readJson(RADIO_SETTINGS_FILE, { volume: config.radio.default_volume });
   radioState.volume = radioSettings.volume;
   const port = Number(process.env.PORT || config.port);
