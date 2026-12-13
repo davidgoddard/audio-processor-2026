@@ -16,7 +16,14 @@
     .row { display:flex; flex-wrap:wrap; align-items:center; gap:9px; margin:9px 0 } label { display:grid; gap:5px; color:var(--muted) } label.inline { display:flex; align-items:center }
     .status { color:var(--muted) } .status.busy { color:#ffd479 } .status.error { color:var(--danger) } .pill { border:1px solid var(--line); border-radius:99px; padding:5px 10px; color:var(--muted) }
     .pill.on { color:#bfffe9; border-color:#27866e } .mode button.active { background:#176f5a; border-color:var(--accent) }
-    .settings { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:10px } .settings input { width:100% }
+    .settings { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); align-items:start; gap:12px } .settings input,.settings select { width:100% }
+    .device-picker { display:grid; gap:6px; margin-bottom:16px }
+    .device-picker select { width:100% }
+    .device-help { min-height:20px; margin:0; font-size:13px }
+    .hardware-options { margin:14px 0; padding:12px 14px; border:1px solid var(--line); border-radius:9px }
+    .hardware-options summary { cursor:pointer; color:var(--text) }
+    .hardware-options .settings { margin-top:12px }
+    .dialog-actions { justify-content:flex-end; margin-top:18px }
     table { width:100%; border-collapse:collapse } th,td { text-align:left; border-bottom:1px solid var(--line); padding:7px } td input { width:100% }
     svg { width:100%; height:300px; background:#111719; border:1px solid var(--line); border-radius:9px }
     #curveChart { cursor:crosshair; touch-action:none; user-select:none }
@@ -111,16 +118,20 @@
 
 <dialog id="hardwareDialog">
   <h2>Hardware and runtime</h2>
+  <p>Select the microphone used for room measurements. It can be unplugged when measurements are finished.</p>
+  <label class="device-picker">Measurement microphone<select id="captureDevice"></select><input id="captureDeviceCustom" placeholder="ALSA device, e.g. hw:CARD=Microphone,DEV=0" hidden><span id="captureDeviceHelp" class="device-help status"></span></label>
   <div class="settings">
-    <label>Capture device<input id="captureDevice" placeholder="hw:1,0"></label>
+    <label>Chirp playback level (%)<input id="measurementLevel" type="number" min="1" max="100"></label>
+    <label>Pre-roll seconds<input id="preRoll" type="number" min="0" max="5" step="0.1"></label>
+  </div>
+  <details class="hardware-options"><summary>Advanced playback and mixer settings</summary><div class="settings">
+    <label>Corrected audio output<select id="correctedOutput"></select></label>
     <label>Playback device<input id="playbackDevice" placeholder="outputdac_direct"></label>
     <label>Mixer card<input id="mixerCard" placeholder="CODEC"></label>
     <label>Mixer control<input id="mixerControl" placeholder="PCM"></label>
-    <label>Measurement level %<input id="measurementLevel" type="number" min="1" max="100"></label>
-    <label>Pre-roll seconds<input id="preRoll" type="number" min="0" max="5" step="0.1"></label>
-  </div>
-  <details><summary>Detected ALSA devices</summary><pre id="hardwareList"></pre></details>
-  <div class="row"><button id="saveHardware" class="primary">Save</button><button id="closeHardware">Cancel</button></div>
+  </div></details>
+  <details class="hardware-options"><summary>Detected ALSA device details</summary><pre id="hardwareList"></pre></details>
+  <div class="row dialog-actions"><button id="closeHardware">Cancel</button><button id="saveHardware" class="primary">Save changes</button></div>
 </dialog>
 
 <dialog id="curveValuesDialog">
@@ -350,9 +361,28 @@ $("saveCurve").onclick=async()=>{
 $("deleteCurve").onclick=()=>{if(confirm(`Delete ${editingCurve}?`))work("Deleting curve…",()=>api(`/api/curves/${encodeURIComponent(editingCurve)}`,{method:"DELETE"}))};
 $("assignCurve").onclick=()=>work("Rendering and activating correction…",()=>api(`/api/profiles/${encodeURIComponent(selectedProfile)}/curve`,{method:"POST",body:JSON.stringify({curve:editingCurve})}));
 
-$("hardwareButton").onclick=async()=>{try{const data=await api("/api/hardware"),r=data.config.recording;$("captureDevice").value=r.capture_device||"";$("playbackDevice").value=r.playback_device||"";$("mixerCard").value=r.mixer_card||"";$("mixerControl").value=r.mixer_control||"";$("measurementLevel").value=r.measurement_level_percent;$("preRoll").value=r.pre_roll_seconds;$("hardwareList").textContent=`CAPTURE\n${data.capture}\n\nPLAYBACK\n${data.playback}`;$("hardwareDialog").showModal()}catch(error){fail(error)}};
+function selectedCaptureDevice(){return $("captureDevice").value==="__custom__"?$("captureDeviceCustom").value.trim():$("captureDevice").value}
+function updateCaptureDeviceHelp(){
+  const custom=$("captureDevice").value==="__custom__"; $("captureDeviceCustom").hidden=!custom;
+  const option=$("captureDevice").selectedOptions[0];
+  $("captureDeviceHelp").textContent=custom?"Enter an ALSA device identifier.":option?.dataset.missing==="true"?"This saved device is not currently connected.":option?.dataset.recommended==="true"?"Recommended USB measurement microphone. Its name remains stable after reconnecting.":"";
+  $("captureDeviceHelp").className=`device-help${option?.dataset.missing==="true"?" status error":" status"}`;
+}
+function populateCaptureDevices(devices,current){
+  const options=(devices||[]).map(device=>{const option=document.createElement("option");option.value=device.id;option.textContent=`${device.card_name} — ${device.device_name}${device.recommended?" (recommended)":device.loopback?" (loopback)":""}`;option.dataset.recommended=device.recommended;return option});
+  if(current&&!options.some(option=>option.value===current)){const option=document.createElement("option");option.value=current;option.textContent=`${current} (not connected)`;option.dataset.missing="true";options.unshift(option)}
+  const custom=document.createElement("option");custom.value="__custom__";custom.textContent="Other / manual ALSA device…";options.push(custom);
+  $("captureDevice").replaceChildren(...options);$("captureDevice").value=current&&options.some(option=>option.value===current)?current:(devices||[]).find(device=>device.recommended)?.id||(devices||[]).find(device=>device.usable)?.id||"__custom__";$("captureDeviceCustom").value="";updateCaptureDeviceHelp();
+}
+function populateCorrectedOutputs(devices,current){
+  const outputs=(devices||[]).filter(device=>!device.loopback).map(device=>{const option=document.createElement("option");option.value=device.id;option.textContent=`${device.card_name} — ${device.device_name}`;return option});
+  if(current&&!outputs.some(option=>option.value===current)){const option=document.createElement("option");option.value=current;option.textContent=`${current} (not connected)`;outputs.unshift(option)}
+  $("correctedOutput").replaceChildren(...outputs);if(current)$("correctedOutput").value=current;
+}
+$("captureDevice").onchange=updateCaptureDeviceHelp;
+$("hardwareButton").onclick=async()=>{try{const data=await api("/api/hardware"),r=data.config.recording;populateCaptureDevices(data.capture_devices,r.capture_device||"");populateCorrectedOutputs(data.playback_devices,data.config.camilladsp?.playback_device||"");$("playbackDevice").value=r.playback_device||"";$("mixerCard").value=r.mixer_card||"";$("mixerControl").value=r.mixer_control||"";$("measurementLevel").value=r.measurement_level_percent;$("preRoll").value=r.pre_roll_seconds;$("hardwareList").textContent=`CAPTURE\n${data.capture}\n\nPLAYBACK\n${data.playback}`;$("hardwareDialog").showModal()}catch(error){fail(error)}};
 $("closeHardware").onclick=()=>$("hardwareDialog").close();
-$("saveHardware").onclick=async()=>{try{await api("/api/config",{method:"PUT",body:JSON.stringify({recording:{capture_device:$("captureDevice").value,playback_device:$("playbackDevice").value,mixer_card:$("mixerCard").value,mixer_control:$("mixerControl").value,measurement_level_percent:Number($("measurementLevel").value),pre_roll_seconds:Number($("preRoll").value)}})});$("hardwareDialog").close()}catch(error){fail(error)}};
+$("saveHardware").onclick=async()=>{try{const captureDevice=selectedCaptureDevice(),correctedOutput=$("correctedOutput").value;if(!captureDevice)throw new Error("Choose a measurement microphone");if(!correctedOutput)throw new Error("Choose a corrected audio output");await api("/api/config",{method:"PUT",body:JSON.stringify({recording:{capture_device:captureDevice,playback_device:$("playbackDevice").value,mixer_card:$("mixerCard").value,mixer_control:$("mixerControl").value,measurement_level_percent:Number($("measurementLevel").value),pre_roll_seconds:Number($("preRoll").value)},camilladsp:{playback_device:correctedOutput}})});$("hardwareDialog").close()}catch(error){fail(error)}};
 refresh().catch(fail);
 </script>
 </body>

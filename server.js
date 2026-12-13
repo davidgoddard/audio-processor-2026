@@ -301,6 +301,37 @@ async function configuredCaptureDevice(config) {
   return `hw:${match[1]},${match[2]}`;
 }
 
+function parseAlsaDevices(output, kind) {
+  const devices = [];
+  const pattern = /^card\s+\d+:\s+([^\s]+)\s+\[([^\]]+)\],\s+device\s+(\d+):\s+([^\[]+)\[([^\]]+)\]/gm;
+  for (const match of String(output || "").matchAll(pattern)) {
+    const card = match[1];
+    const cardName = match[2].trim();
+    const deviceNumber = Number(match[3]);
+    const deviceName = match[5].trim();
+    const text = `${card} ${cardName} ${deviceName}`.toLowerCase();
+    const loopback = text.includes("loopback");
+    const microphone = /\bmicrophone\b|\bmic\b/.test(text);
+    devices.push({
+      id: `hw:CARD=${card},DEV=${deviceNumber}`,
+      card,
+      card_name: cardName,
+      device: deviceNumber,
+      device_name: deviceName,
+      kind,
+      loopback,
+      recommended: kind === "capture" && microphone && !loopback,
+      usable: !loopback,
+    });
+  }
+  return devices.sort((left, right) =>
+    Number(right.recommended) - Number(left.recommended)
+    || Number(left.loopback) - Number(right.loopback)
+    || left.card_name.localeCompare(right.card_name)
+    || left.device - right.device
+  );
+}
+
 async function setMeasurementBalance(config, side) {
   const recording = config.recording;
   if (!recording.mixer_card || !recording.mixer_control) return;
@@ -649,11 +680,31 @@ app.post("/api/profiles/:name/curve", async (req, res, next) => {
 app.get("/api/hardware", async (_req, res, next) => {
   try {
     const [capture, playback] = await Promise.all([run("arecord", ["-l"]), run("aplay", ["-l"])]);
-    res.json({ capture: capture.stdout, playback: playback.stdout, config: await getConfig() });
+    res.json({
+      capture: capture.stdout,
+      playback: playback.stdout,
+      capture_devices: parseAlsaDevices(capture.stdout, "capture"),
+      playback_devices: parseAlsaDevices(playback.stdout, "playback"),
+      config: await getConfig(),
+    });
   } catch (error) { next(error); }
 });
 app.put("/api/config", async (req, res, next) => {
-  try { const config = merge(await getConfig(), req.body || {}); await writeJson(CONFIG_FILE, config); res.json(config); }
+  try {
+    const previous = await getConfig();
+    const config = merge(previous, req.body || {});
+    await writeJson(CONFIG_FILE, config);
+    const playbackChanged = config.camilladsp?.playback_device !== previous.camilladsp?.playback_device;
+    if (playbackChanged && config.camilladsp?.enabled) {
+      try { await restartCamilla(); }
+      catch (error) {
+        await writeJson(CONFIG_FILE, previous);
+        await restartCamilla().catch(rollbackError => log("CamillaDSP rollback warning", rollbackError.message));
+        throw error;
+      }
+    }
+    res.json(config);
+  }
   catch (error) { next(error); }
 });
 app.get("/api/radio/stations", async (_req, res, next) => { try { res.json(await readJson(STATIONS_FILE, [])); } catch (error) { next(error); } });
