@@ -875,7 +875,7 @@ the state watchers and network renderers resume.
 
 ### CamillaDSP
 
-CamillaDSP's devices, chunk size, queue limit, target buffer level, live WAV
+CamillaDSP's devices, playback format, chunk size, queue limit, target buffer level, live WAV
 paths, configuration path, and service are configured under `camilladsp` in
 `app.config.json`.
 
@@ -885,9 +885,9 @@ The production settings use:
 |---|---|
 | Capture | `hw:Loopback,1,0`, stereo S32_LE |
 | Playback | `hw:CODEC,0,0`, stereo S16_LE |
-| Chunk | 1,024 frames |
+| Chunk | 512 frames |
 | Queue limit | 2 chunks |
-| Target level | 2,048 frames |
+| Target level | 1,024 frames |
 | Rate adjustment | Enabled using ALSA loopback clock tuning |
 
 The app validates every generated configuration with `camilladsp --check`

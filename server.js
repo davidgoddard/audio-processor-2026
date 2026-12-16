@@ -5,6 +5,7 @@ const fs = require("fs/promises");
 const fssync = require("fs");
 const path = require("path");
 const net = require("net");
+const crypto = require("crypto");
 const { spawn } = require("child_process");
 
 const ROOT = __dirname;
@@ -94,6 +95,54 @@ function run(command, args, options = {}) {
     child.once("close", code => code === 0
       ? resolve({ stdout: stdout.trim(), stderr: stderr.trim() })
       : reject(new Error(`${command} exited ${code}: ${stderr.trim() || stdout.trim()}`)));
+  });
+}
+
+function camillaCommand(config, command) {
+  return new Promise((resolve, reject) => {
+    const payload = Buffer.from(JSON.stringify(command));
+    const mask = crypto.randomBytes(4);
+    const header = payload.length < 126
+      ? Buffer.from([0x81, 0x80 | payload.length])
+      : Buffer.from([0x81, 0xfe, payload.length >> 8, payload.length & 0xff]);
+    const masked = Buffer.from(payload.map((value, index) => value ^ mask[index % 4]));
+    const key = crypto.randomBytes(16).toString("base64");
+    const socket = net.createConnection({ host: config.host || "127.0.0.1", port: Number(config.port) });
+    let buffer = Buffer.alloc(0), upgraded = false, settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      error ? reject(error) : resolve(value);
+    };
+    socket.setTimeout(2000, () => finish(new Error("CamillaDSP control timed out")));
+    socket.on("error", error => finish(error));
+    socket.on("connect", () => socket.write([
+      "GET / HTTP/1.1", `Host: ${config.host || "127.0.0.1"}:${config.port}`,
+      "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${key}`,
+      "Sec-WebSocket-Version: 13", "", "",
+    ].join("\r\n")));
+    socket.on("data", chunk => {
+      buffer = Buffer.concat([buffer, chunk]);
+      if (!upgraded) {
+        const end = buffer.indexOf("\r\n\r\n");
+        if (end < 0) return;
+        const response = buffer.subarray(0, end).toString("ascii");
+        if (!/^HTTP\/1\.1 101\b/.test(response)) return finish(new Error("CamillaDSP rejected WebSocket control"));
+        upgraded = true;
+        buffer = buffer.subarray(end + 4);
+        socket.write(Buffer.concat([header, mask, masked]));
+      }
+      if (buffer.length < 2) return;
+      let length = buffer[1] & 0x7f, offset = 2;
+      if (length === 126) {
+        if (buffer.length < 4) return;
+        length = buffer.readUInt16BE(2); offset = 4;
+      }
+      if (buffer.length < offset + length) return;
+      try { finish(null, JSON.parse(buffer.subarray(offset, offset + length).toString("utf8"))); }
+      catch (error) { finish(error); }
+    });
   });
 }
 
@@ -190,6 +239,8 @@ function wavDuration(file) {
 function camillaConfiguration(config, mode) {
   const cdsp = config.camilladsp;
   const passthrough = mode === "passthrough";
+  const configuredGain = Number(cdsp.output_gains?.[cdsp.playback_device] ?? 0);
+  const outputGain = Number.isFinite(configuredGain) ? Math.max(-30, Math.min(12, configuredGain)) : 0;
   return {
     devices: {
       samplerate: Number(config.sample_rate),
@@ -202,7 +253,8 @@ function camillaConfiguration(config, mode) {
         type: "Alsa", channels: 2, device: cdsp.capture_device, format: "S32_LE",
       },
       playback: {
-        type: "Alsa", channels: 2, device: cdsp.playback_device, format: "S16_LE",
+        type: "Alsa", channels: 2, device: cdsp.playback_device,
+        format: cdsp.playback_format || "S16_LE",
       },
     },
     filters: {
@@ -214,11 +266,16 @@ function camillaConfiguration(config, mode) {
         type: "Conv",
         parameters: { type: "Wav", filename: path.resolve(ROOT, passthrough ? cdsp.live_right_passthrough_wav : cdsp.live_right_wav), channel: 0 },
       },
+      output_gain: {
+        type: "Gain",
+        parameters: { gain: outputGain },
+      },
     },
     mixers: {},
     pipeline: [
       { type: "Filter", channels: [0], names: ["left_fir"] },
       { type: "Filter", channels: [1], names: ["right_fir"] },
+      { type: "Filter", channels: [0, 1], names: ["output_gain"] },
     ],
   };
 }
@@ -303,17 +360,30 @@ async function configuredCaptureDevice(config) {
 
 function parseAlsaDevices(output, kind) {
   const devices = [];
-  const pattern = /^card\s+\d+:\s+([^\s]+)\s+\[([^\]]+)\],\s+device\s+(\d+):\s+([^\[]+)\[([^\]]+)\]/gm;
+  const pattern = /^card\s+(\d+):\s+([^\s]+)\s+\[([^\]]+)\],\s+device\s+(\d+):\s+([^\[]+)\[([^\]]+)\]/gm;
   for (const match of String(output || "").matchAll(pattern)) {
-    const card = match[1];
-    const cardName = match[2].trim();
-    const deviceNumber = Number(match[3]);
-    const deviceName = match[5].trim();
+    const cardIndex = Number(match[1]);
+    const card = match[2];
+    const cardName = match[3].trim();
+    const deviceNumber = Number(match[4]);
+    const deviceName = match[6].trim();
     const text = `${card} ${cardName} ${deviceName}`.toLowerCase();
     const loopback = text.includes("loopback");
     const microphone = /\bmicrophone\b|\bmic\b/.test(text);
+    let formats = [];
+    if (kind === "playback") {
+      try {
+        const stream = fssync.readFileSync(`/proc/asound/card${cardIndex}/stream${deviceNumber}`, "utf8");
+        const playback = stream.split(/^Capture:/m)[0].split(/^Playback:/m)[1] || "";
+        formats = [...new Set([...playback.matchAll(/^\s*Format:\s+(\S+)/gm)]
+          .map(format => format[1].replace(/^S24_3LE$/, "S24_3_LE")))];
+      } catch (_error) { /* Non-USB and virtual devices may not expose stream metadata. */ }
+    }
+    const playbackFormat = ["S32_LE", "S24_3_LE", "S24_LE", "S16_LE"]
+      .find(format => formats.includes(format)) || null;
     devices.push({
       id: `hw:CARD=${card},DEV=${deviceNumber}`,
+      card_index: cardIndex,
       card,
       card_name: cardName,
       device: deviceNumber,
@@ -322,6 +392,8 @@ function parseAlsaDevices(output, kind) {
       loopback,
       recommended: kind === "capture" && microphone && !loopback,
       usable: !loopback,
+      formats,
+      playback_format: playbackFormat,
     });
   }
   return devices.sort((left, right) =>
@@ -330,6 +402,11 @@ function parseAlsaDevices(output, kind) {
     || left.card_name.localeCompare(right.card_name)
     || left.device - right.device
   );
+}
+
+function canonicalAlsaDevice(id) {
+  const match = String(id || "").match(/^hw:([^,]+),(\d+),\d+$/);
+  return match ? `hw:CARD=${match[1]},DEV=${match[2]}` : String(id || "");
 }
 
 async function setMeasurementBalance(config, side) {
@@ -595,7 +672,13 @@ async function stopRadio({ resumeSources = true } = {}) {
 
 const app = express();
 app.use(express.json({ limit: "1mb" }));
-app.use(express.static(WEB));
+app.use(express.static(WEB, {
+  setHeaders(response, file) {
+    if (path.extname(file).toLowerCase() === ".html") {
+      response.setHeader("Cache-Control", "no-store");
+    }
+  },
+}));
 app.get("/radio", (_req, res) => res.sendFile(path.join(WEB, "radio.html")));
 
 app.get("/api/state", async (_req, res, next) => {
@@ -689,12 +772,35 @@ app.get("/api/hardware", async (_req, res, next) => {
     });
   } catch (error) { next(error); }
 });
+app.post("/api/output-gain/preview", async (req, res, next) => {
+  try {
+    const config = await getConfig(), device = String(req.body?.device || "");
+    const activeDevice = String(config.camilladsp?.playback_device || "");
+    if (canonicalAlsaDevice(device) !== canonicalAlsaDevice(activeDevice)) {
+      throw Object.assign(new Error("Save the output selection before previewing its gain"), { status: 409 });
+    }
+    const requested = Number(req.body?.gain_db);
+    if (!Number.isFinite(requested) || requested < -30 || requested > 12) {
+      throw Object.assign(new Error("Gain must be between -30 and +12 dB"), { status: 400 });
+    }
+    const saved = Number(config.camilladsp?.output_gains?.[device]
+      ?? config.camilladsp?.output_gains?.[activeDevice] ?? 0);
+    const previewOffset = requested - (Number.isFinite(saved) ? saved : 0);
+    const response = await camillaCommand(config.camilladsp, { SetVolume: previewOffset });
+    if (response?.SetVolume?.result !== "Ok") throw new Error("CamillaDSP rejected the gain preview");
+    res.json({ device, gain_db: requested, preview_offset_db: previewOffset });
+  } catch (error) { next(error); }
+});
 app.put("/api/config", async (req, res, next) => {
   try {
     const previous = await getConfig();
     const config = merge(previous, req.body || {});
     await writeJson(CONFIG_FILE, config);
-    const playbackChanged = config.camilladsp?.playback_device !== previous.camilladsp?.playback_device;
+    const activeDevice = config.camilladsp?.playback_device;
+    const playbackChanged = activeDevice !== previous.camilladsp?.playback_device
+      || config.camilladsp?.playback_format !== previous.camilladsp?.playback_format
+      || Number(config.camilladsp?.output_gains?.[activeDevice] ?? 0)
+        !== Number(previous.camilladsp?.output_gains?.[activeDevice] ?? 0);
     if (playbackChanged && config.camilladsp?.enabled) {
       try { await restartCamilla(); }
       catch (error) {
